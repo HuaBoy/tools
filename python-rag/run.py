@@ -1,11 +1,24 @@
-"""启动入口：确保 Windows 事件循环兼容性"""
+"""启动入口：显式使用 SelectorEventLoop（psycopg 异步不支持 Windows 默认的 ProactorEventLoop）"""
 import asyncio
+import selectors
 import sys
 
-if sys.platform == "win32":
-    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-
 import uvicorn
+
 from main import app
 
-uvicorn.run(app, host="127.0.0.1", port=8001)
+
+async def _serve():
+    config = uvicorn.Config(app, host="127.0.0.1", port=8001, loop="asyncio")
+    server = uvicorn.Server(config)
+    await server.serve()
+
+
+if __name__ == "__main__":
+    if sys.platform == "win32":
+        asyncio.run(
+            _serve(),
+            loop_factory=lambda: asyncio.SelectorEventLoop(selectors.SelectSelector()),
+        )
+    else:
+        asyncio.run(_serve())
