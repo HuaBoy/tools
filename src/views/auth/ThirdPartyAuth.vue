@@ -4,7 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import GlassCard from '@/components/GlassCard.vue';
 import CryptoJS from 'crypto-js';
 import { updateLoginStatus, saveCredentials as saveUnifiedCredentials, loginStatus, onLoginStatusChange } from '@/utils/loginStatus.js';
-import { performLogin } from '@/utils/platformLogin.js';
+import { performLogin, parseResponseJson } from '@/utils/platformLogin.js';
 import { platformApis } from '@/data/platformApis.js';
 
 // 接口说明区块：当前选中的平台
@@ -763,8 +763,8 @@ const performApiLoginAuto = async () => {
       'Tenant-Id': '000000'
     }
   });
-  const result = await response.json();
-  if (result.code === 200 && result.data && result.data.access_token) {
+  const result = await parseResponseJson(response);
+  if (result && result.code === 200 && result.data && result.data.access_token) {
     // 保存登录信息
     saveApiLoginRecord({
       username: apiLoginForm.username,
@@ -795,8 +795,8 @@ const performFactoryLoginAuto = async () => {
       'Tenant-Id': '000000'
     }
   });
-  const result = await response.json();
-  if (result.code === 200 && result.data && result.data.access_token) {
+  const result = await parseResponseJson(response);
+  if (result && result.code === 200 && result.data && result.data.access_token) {
     // 保存登录信息
     saveFactoryLoginRecord({
       username: factoryLoginForm.username,

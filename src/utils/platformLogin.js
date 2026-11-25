@@ -197,6 +197,30 @@ const syncGlobalLoginState = (platform, username, passwordMd5, accessToken, expi
   console.log(`[全局登录同步] ${config.name} 登录成功，Header 状态已同步`);
 };
 
+// 健壮解析第三方响应：对方偶尔返回 "null"/"true" 后跟脏字符，
+// 直接 response.json() 会抛 "Unexpected non-whitespace character after JSON"。
+// 这里保留原始文本，失败时带上原文便于定位，同时兼容被污染的响应。
+export const parseResponseJson = async (response) => {
+  const text = await response.text();
+  const cleaned = (text || '').replace(/^\uFEFF/, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch (e) {
+    // 响应被污染（如 "null<script>..." / "true..." / JSON 后拼接 HTML）时，
+    // 从任意位置提取首个完整的 JSON 对象或数组，避免误判登录失败。
+    const objStart = cleaned.search(/[\[{]/);
+    if (objStart > 0) {
+      const candidate = cleaned.slice(objStart);
+      for (let end = candidate.length; end > 0; end--) {
+        try {
+          return JSON.parse(candidate.slice(0, end));
+        } catch (_) { /* 继续缩短 */ }
+      }
+    }
+    throw new Error(`接口返回非标准JSON(${e.message})，原始内容：${cleaned.slice(0, 200)}`);
+  }
+};
+
 // 执行登录
 export const performLogin = async (platform, username, password) => {
   const config = PLATFORMS[platform];
@@ -243,14 +267,14 @@ export const performLogin = async (platform, username, password) => {
       }
     });
 
-    const result = await response.json();
-    if (result.code === 200 && result.data && result.data.access_token) {
+    const result = await parseResponseJson(response);
+    if (result && result.code === 200 && result.data && result.data.access_token) {
       // 统一同步全局登录状态（Header、token、凭据、历史记录）
       syncGlobalLoginState(platform, username, passwordMd5, result.data.access_token, result.data.expires_in);
 
       return { success: true, data: result.data };
     }
-    return { success: false, message: result.msg || '登录失败' };
+    return { success: false, message: (result && (result.msg || result.error_description)) || '登录失败' };
   } catch (error) {
     return { success: false, message: '登录请求失败：' + error.message };
   }

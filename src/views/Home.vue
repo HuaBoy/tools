@@ -1,5 +1,6 @@
 <script setup>
 import { ref, computed, onMounted, nextTick, watch } from 'vue'
+import { ElMessageBox } from 'element-plus'
 import { useRouter } from 'vue-router'
 import { aiService } from '@/services/aiService'
 import { useLocalDiagnosis } from '@/composables/useLocalDiagnosis'
@@ -342,15 +343,38 @@ async function handleSend() {
   const cmd = parseQuickCmd(text)
   if (cmd) { pushMessage('assistant', `🔗 已为你跳转到对应功能页面。\n\n如需在对话中直接查询，请输入：查询SN编号为xxx的设备信息`); return }
 
+  // 设备配置修改（自动化流程）：查设备 → 弹窗确认 → 保存
+  const configIntent = parseDeviceConfigIntent(text)
+  if (configIntent) {
+    aiThinking.value = true
+    pushMessage('assistant', `⚙️ 正在解析设备 ${configIntent.deviceCode} 的配置修改：${configIntent.changes.map(c => `${c.display}=${c.value}`).join('、')} ...`)
+    try {
+      const reply = await applyDeviceConfig(configIntent.deviceCode, configIntent.changes)
+      chatMessages.value.pop()
+      pushMessage('assistant', reply)
+      recentTasks.value.unshift({ id: Date.now(), query: text, reply: reply.slice(0, 120), time: new Date() })
+      if (recentTasks.value.length > 10) recentTasks.value.pop()
+    } finally {
+      aiThinking.value = false
+    }
+    return
+  }
+
   // 本地意图拆解：设备/手持机 SN 信息查询 + 爆破作业查询
   const deviceIntent = parseDeviceQueryIntent(text)
   if (deviceIntent) {
     // 如果只查设备信息（不含爆破作业），直接查
     if (deviceIntent.queryDevice && !deviceIntent.queryBlast) {
       aiThinking.value = true
-      pushMessage('assistant', `🔎 正在检索设备 ${deviceIntent.deviceCode} 的设备信息...`)
+      const isBatch = deviceIntent.isBatch
+      const codes = deviceIntent.deviceCodes || [deviceIntent.deviceCode]
+      pushMessage('assistant', isBatch
+        ? `🔎 正在批量检索 ${codes.length} 个设备：${codes.join('、')} ...`
+        : `🔎 正在检索设备 ${deviceIntent.deviceCode} 的设备信息...`)
       try {
-        const reply = await queryDeviceInfoInChat(deviceIntent.deviceCode)
+        const reply = isBatch
+          ? await queryDevicesBatch(codes)
+          : await queryDeviceInfoInChat(deviceIntent.deviceCode)
         chatMessages.value.pop()
         pushMessage('assistant', reply)
         generateSuggestions(reply)
@@ -451,14 +475,23 @@ function parseDeviceQueryIntent(text) {
   const hasQueryIntent = /查询|检索|搜索|查找|查一下|看看|查/.test(text)
   const hasDeviceMark = /设备|手持机|产品|SN|编号|sn|机器/.test(text)
   const hasBlastMark = /爆破|作业|任务|工程/.test(text)
-  const snMatch = text.match(/\b(DZ[a-zA-Z0-9-]+|\d{8,})\b/i) // 支持 DZ 开头或纯数字 SN（如 869850022329161）
+  // 支持一次提取多个 SN（DZ 开头或纯数字），去重并保留出现顺序
+  const snMatches = text.match(/\b(DZ[a-zA-Z0-9-]+|\d{8,})\b/ig) || []
+  const deviceCodes = [...new Set(snMatches.map(s => s.toUpperCase()))]
+  const snMatch = deviceCodes.length ? [deviceCodes[0]] : null
 
-  // 有 SN 的情况（原有逻辑）
+  // 有 SN 的情况（支持单个或多个批量）
   if (hasQueryIntent && (hasDeviceMark || hasBlastMark) && snMatch) {
-    const deviceCode = snMatch[0].toUpperCase()
+    const deviceCode = deviceCodes[0]
     const queryDevice = hasDeviceMark || /设备/.test(text)
     const queryBlast = hasBlastMark || /爆破|作业|任务/.test(text)
-    return { deviceCode, queryDevice: queryDevice || !queryBlast, queryBlast: queryBlast || !queryDevice }
+    return {
+      deviceCode,
+      deviceCodes,
+      isBatch: deviceCodes.length > 1,
+      queryDevice: queryDevice || !queryBlast,
+      queryBlast: queryBlast || !queryDevice
+    }
   }
 
   // 无 SN 但明确查询爆破作业 → 走爆破作业接口（deviceCode 为空）
@@ -584,8 +617,7 @@ async function queryBlastTaskInChat(deviceCode, startDate, endDate) {
       return formatBlastReply(deviceCode, records, total, dateInfo)
     }
     if (result.code === 401) {
-      localStorage.removeItem('mp_token')
-      localStorage.removeItem('mp_token_expire')
+      clearMpLogin()
       return `⚠️ 云系统登录已过期，请重新登录后重试。`
     }
     return `❌ 爆破作业查询失败：${result.msg || result.message || '未知错误'}`
@@ -621,8 +653,145 @@ function formatBlastReply(deviceCode, records, total, dateInfo = '') {
 
 // ===== 对话式设备信息查询（本地直查接口，无需跳转 / AI 服务） =====
 const DEVICE_QUERY_URL = '/api/blade-detonate/blastDeviceFactory/page'
+const DEVICE_CONFIG_URL = '/api/blade-detonate/blastDeviceFactory/configBatch'
+
+// 配置字段的中文别名（用于把自然语言里的说法映射到实际字段名）
+// 未列入的字段仍可用英文字段名直接指定
+// 别名以盛景平台 singleDeviceManage 页面的真实 label 为准
+const DEVICE_CONFIG_ALIASES = {
+  '版本场景': 'deviceScene', '单台配置总开关': 'singleStatus', '单台配置': 'singleStatus',
+  '单台状态': 'singleStatus', '组网检测': 'networkDetection', '网络检测': 'networkDetection',
+  '授时起爆': 'timingDetonation', '定时起爆': 'timingDetonation', '手动录入': 'openLr',
+  '授权查看录入': 'openSl', '多网络': 'openDwl', '录入雷管': 'codeInput', '密码输入': 'codeInput',
+  '单发检测上传': 'openDfUpload', '单发检测': 'singleRead', '单次读取': 'singleRead',
+  '数据管理': 'dataManager', '数据管理删除数据': 'deleteData', '删除数据': 'deleteData',
+  '电流限制': 'openDl', '特殊5秒模式开关': 'openSpecialFiveSecond',
+  '特殊5秒模式配置秒量': 'specialFiveSecondValue',
+  '煤许高压比对': 'openMxHvComparison', '是否开启煤许高压比对': 'openMxHvComparison',
+  '起爆非合格雷管': 'openUnQualityDetonator', '是否起爆非合格雷管': 'openUnQualityDetonator',
+  '反向录入': 'openReverseInput', '是否允许反向录入': 'openReverseInput',
+  '密码CRC校验': 'openPwdCrcVerification', '是否开启密码CRC校验': 'openPwdCrcVerification',
+  '煤许自编程': 'openMxSelfProgramming', '是否开启煤许自编程': 'openMxSelfProgramming',
+  '多密码动态配置': 'multiPasswordConfig', '多密码动态配置煤许': 'multiPasswordConfig',
+  '异常数据开关': 'exceptionDataSwitch', '秒量平台设置': 'openMlPlat',
+  '启用开关': 'status', '状态': 'status', '级联盒': 'openJlh', '级联设置': 'openJl',
+  '倒计时': 'openDjs', '解锁模式': 'openUnlock', '起爆白名单': 'openBlastWhiteList',
+  '录音开关': 'openLy', '人脸识别': 'openFaceIdent', '人脸身份': 'openFaceIdent',
+  '人脸录入': 'openFaceRecord', '人脸记录': 'openFaceRecord',
+  '身份证': 'openIdCard', '是否可编辑身份证': 'openIdCard',
+  '指纹功能': 'openFingerFunction', '指纹录入': 'openFingerRecord', '指纹记录': 'openFingerRecord',
+  '时间限制': 'openTime', '是否打开时间限制': 'openTime',
+  '必须绑定爆破公司': 'mustBindBlastCompany', '是否必须绑定爆破公司': 'mustBindBlastCompany',
+  '下发控制器编号开关': 'openServerNumber', '下发控制器编号': 'issuedControllerCode',
+  '控制器编号': 'issuedControllerCode', '起爆器起爆数量开关': 'openBlastNumSet',
+  '起爆器起爆数量': 'blastNumLimit', '爆破次数限制': 'blastNumLimit',
+  '爆破数量限制': 'blastNumLimit', '起爆次数限制': 'blastNumLimit',
+  '布药步长': 'dispersionStep', '布药值': 'dispersionValue', '电子围栏': 'electricFance',
+  '阻抗值': 'impedanceValue', '漏电流值': 'leakageCurrentValue',
+  '长延时倒计时': 'longDelayControlCountdownTime', '记录密码': 'openRecordPassword',
+  '二次定位验证': 'openSecondaryPositioningVerify', '快速检查': 'openFastCheck'
+}
+
+// configBatch 提交时需要的完整字段与默认值（page 返回的记录会覆盖其中已有字段）
+const DEVICE_CONFIG_DEFAULTS = {
+  blastNumLimit: 400, codeInput: 1, dataManager: 1, deleteData: 0,
+  deviceScene: '2', dispersionStep: 15, dispersionValue: 0, electricFance: [],
+  exceptionDataSwitch: 0, impedanceValue: 60, issuedControllerCode: '',
+  leakageCurrentValue: 20000, longDelayControlCountdownTime: 8,
+  mlPlat: [], multiPasswordConfig: 0, mustBindBlastCompany: 1, networkDetection: 1,
+  openAutoGoOnline: 1, openBlastNumSet: 0, openBlastWhiteList: 0, openBlockOnline: 0,
+  openDfUpload: 1, openDispersion: 0, openDjs: 1, openDl: 0, openDwl: 1,
+  openFaceIdent: 0, openFaceRecord: 0, openFastCheck: 1, openFingerFunction: 0,
+  openFingerRecord: 0, openIdCard: 0, openJl: 0, openJlh: 0, openLogAutoUpload: 0,
+  openLongDelayControl: 0, openLr: 1, openLy: 0, openMlPlat: 0, openMxHvComparison: 0,
+  openMxSelfProgramming: 0, openPwdCrcVerification: 0, openRecordPassword: 0,
+  openReverseInput: 0, openSecondaryPositioningVerify: 0, openServerNumber: 1, openSl: 1,
+  openSpecialFiveSecond: 0, openSpecialPermission: 0, openTime: 0, openUnQualityDetonator: 0,
+  openUnlock: 0, permissionCount: 0, permissionEndDate: '', permissionStartDate: '',
+  singleRead: 1, singleStatus: 1, specialFiveSecondValue: 0, status: 1, timingDetonation: 1,
+  validateDate: '', validityPeriod1Max: '', validityPeriod1Min: '', validityPeriod2Max: '',
+  validityPeriod2Min: '', validityPeriod3Max: '', validityPeriod3Min: '',
+  seconds5: '5', seconds6: '6', seconds7: '7', seconds8: '8', seconds9: '9',
+  secondsA: 'A', secondsB: 'B', secondsC: 'C', secondsD: 'D', secondsE: 'E', secondsF: 'F'
+}
+
+// 把自然语言里的字段名（中文别名或英文）归一化为实际字段名
+function resolveConfigField(raw) {
+  const original = String(raw).trim().replace(/[\s'"“”]/g, '')
+  const key = original.toLowerCase()
+  if (DEVICE_CONFIG_ALIASES[key]) return DEVICE_CONFIG_ALIASES[key]
+  // 英文字段名保持原样精确匹配（字段表为驼峰命名）
+  if (Object.prototype.hasOwnProperty.call(DEVICE_CONFIG_DEFAULTS, original)) return original
+  for (const [cn, field] of Object.entries(DEVICE_CONFIG_ALIASES)) {
+    if (cn.toLowerCase() === key) return field
+  }
+  return null
+}
+
+// 解析配置修改意图：返回 { deviceCode, changes:[{field, value, display}] } 或 null
+function parseDeviceConfigIntent(text) {
+  const t = text.trim()
+  const snMatch = t.match(/\b(DZ[a-zA-Z0-9-]+|\d{8,})\b/i)
+  if (!snMatch) return null
+  const deviceCode = snMatch[0].toUpperCase()
+  const rest = t.replace(snMatch[0], ' ')
+
+  // 收集所有可识别字段说法：中文别名 + 英文字段名，长名优先避免子串误匹配
+  const fieldNames = []
+  for (const [cn, field] of Object.entries(DEVICE_CONFIG_ALIASES)) fieldNames.push({ name: cn, field })
+  for (const f of Object.keys(DEVICE_CONFIG_DEFAULTS)) fieldNames.push({ name: f, field: f })
+  fieldNames.sort((a, b) => b.name.length - a.name.length)
+
+  const parseRawValue = (raw) => {
+    raw = String(raw || '').replace(/^["'“”]|["'“”]$/g, '')
+    if (/^(开启|打开|启用|true|on|是)$/i.test(raw)) return 1
+    if (/^(关闭|关掉|禁用|false|off|否)$/i.test(raw)) return 0
+    if (/^-?\d+(?:\.\d+)?$/.test(raw)) return Number(raw)
+    return raw
+  }
+  const verbValue = /(?:改成|改为|设置为|设为|设置成|调整为|变更为|变更|为)\s*(?:为)?\s*("[^"]*"|'[^']*'|-?\d+(?:\.\d+)?|[^\s,，、;；]+)?/
+  const verbOn = /(?:为)?(开启|打开|启用)/
+  const verbOff = /(?:为)?(关闭|关掉|禁用)/
+
+  const changes = []
+  for (const fn of fieldNames) {
+    const idx = rest.toLowerCase().indexOf(fn.name.toLowerCase())
+    if (idx < 0) continue
+    const after = rest.slice(idx + fn.name.length)
+    const mv = after.match(verbValue), mo = after.match(verbOn), mf = after.match(verbOff)
+    const positions = [
+      mv ? { p: mv.index, type: 'v', m: mv } : null,
+      mo ? { p: mo.index, type: 'on', m: mo } : null,
+      mf ? { p: mf.index, type: 'off', m: mf } : null
+    ].filter(Boolean).sort((a, b) => a.p - b.p)
+    if (!positions.length) continue
+    const first = positions[0]
+    const value = first.type === 'on' ? 1 : first.type === 'off' ? 0 : parseRawValue(first.m[1])
+    if (!changes.some(c => c.field === fn.field)) changes.push({ field: fn.field, value, display: fn.name })
+  }
+
+  // 补充：field=value / field为value 形式
+  const kvRe = /([A-Za-z][A-Za-z0-9_]*)\s*[=:：]\s*("[^"]*"|'[^']*'|-?\d+(?:\.\d+)?|[^\s,，、;；]+)/g
+  let km
+  while ((km = kvRe.exec(rest)) !== null) {
+    const field = resolveConfigField(km[1])
+    if (!field) continue
+    if (!changes.some(c => c.field === field)) changes.push({ field, value: parseRawValue(km[2]), display: km[1] })
+  }
+
+  if (!changes.length) return null
+  return { deviceCode, changes }
+}
 
 function getDeviceQueryToken() {
+  // 优先读取「三方账号授权」页的权威凭据（third_party_credentials.mp）
+  // 授权页显示"已登录"就是依据这里的 accessToken，必须以它为准，避免误判过期
+  try {
+    const all = JSON.parse(localStorage.getItem('third_party_credentials') || '{}')
+    const mp = all.mp
+    if (mp && mp.accessToken) return mp.accessToken
+  } catch (e) { /* ignore */ }
+
   let token = localStorage.getItem('mp_token')
   if (token) {
     const expire = Number(localStorage.getItem('mp_token_expire') || 0)
@@ -638,6 +807,47 @@ function getDeviceQueryToken() {
   return ''
 }
 
+// 云系统登录过期时，清理所有 mp 登录痕迹（含三方授权页凭据）
+function clearMpLogin() {
+  localStorage.removeItem('mp_token')
+  localStorage.removeItem('mp_token_expire')
+  try {
+    const all = JSON.parse(localStorage.getItem('third_party_credentials') || '{}')
+    delete all.mp
+    localStorage.setItem('third_party_credentials', JSON.stringify(all))
+  } catch (e) { /* ignore */ }
+  try {
+    const tester = JSON.parse(localStorage.getItem('tester_credentials') || '{}')
+    if (tester) localStorage.removeItem('tester_credentials')
+  } catch (e) { /* ignore */ }
+}
+
+// 单条设备查询的底层实现：返回结构化结果，供单条/批量复用
+async function fetchDeviceRecord(deviceCode, token) {
+  const params = new URLSearchParams()
+  params.append('deviceCode', deviceCode)
+  params.append('current', 1)
+  params.append('size', 10)
+  const response = await fetch(`${DEVICE_QUERY_URL}?${params.toString()}`, {
+    method: 'GET',
+    headers: {
+      'accept': 'application/json, text/plain, */*',
+      'authorization': 'Basic ' + btoa('saber:saber_secret'),
+      'blade-auth': `bearer ${token}`,
+      'tenant-id': '000000'
+    }
+  })
+  const result = await response.json()
+  if (result.code === 200 && result.data) {
+    return { ok: true, records: result.data.records || [], total: result.data.total || 0 }
+  }
+  if (result.code === 401) {
+    clearMpLogin()
+    return { ok: false, error: '登录过期' }
+  }
+  return { ok: false, error: result.msg || result.message || '未知错误' }
+}
+
 async function queryDeviceInfoInChat(deviceCode) {
   let token = getDeviceQueryToken()
   if (!token) {
@@ -649,33 +859,144 @@ async function queryDeviceInfoInChat(deviceCode) {
     if (!token) return `⚠️ 登录完成后仍未获取到凭证，请前往「三方账号授权」页面配置后重试。`
   }
   try {
-    const params = new URLSearchParams()
-    params.append('deviceCode', deviceCode)
-    params.append('current', 1)
-    params.append('size', 10)
-    const response = await fetch(`${DEVICE_QUERY_URL}?${params.toString()}`, {
-      method: 'GET',
+    const r = await fetchDeviceRecord(deviceCode, token)
+    if (!r.ok) {
+      if (r.error === '登录过期') return `⚠️ 云系统登录已过期，请重新登录后重试。`
+      return `❌ 查询失败：${r.error}`
+    }
+    return formatDeviceReply(deviceCode, r.records, r.total)
+  } catch (e) {
+    return '❌ 网络请求失败：' + (e.message || '请稍后重试')
+  }
+}
+
+// 批量设备查询：并发查询多个 SN，逐条汇总状态
+async function queryDevicesBatch(deviceCodes) {
+  let token = getDeviceQueryToken()
+  if (!token) {
+    const res = await showLoginDialog('mp')
+    if (!res || !res.success) {
+      return `⚠️ 批量查询设备需要登录云系统。\n\n请在弹出的登录窗口中完成登录后重试，或前往「三方账号授权」页面配置账号。`
+    }
+    token = getDeviceQueryToken()
+    if (!token) return `⚠️ 登录完成后仍未获取到凭证，请前往「三方账号授权」页面配置后重试。`
+  }
+
+  const results = await Promise.all(deviceCodes.map(async (code) => {
+    try {
+      const r = await fetchDeviceRecord(code, token)
+      return { code, ...r }
+    } catch (e) {
+      return { code, ok: false, error: e.message || '请求失败' }
+    }
+  }))
+
+  const found = results.filter(r => r.ok && r.records.length)
+  const empty = results.filter(r => r.ok && !r.records.length)
+  const failed = results.filter(r => !r.ok)
+  if (failed.some(r => r.error === '登录过期')) {
+    return `⚠️ 云系统登录已过期，请重新登录后重试。`
+  }
+
+  const fmt = (v) => (v === null || v === undefined || v === '') ? '-' : v
+  const header = `✅ 批量查询完成：共 ${deviceCodes.length} 个设备，查到 ${found.length} 个，未找到 ${empty.length} 个，失败 ${failed.length} 个`
+  const sections = results.map((r, i) => {
+    if (!r.ok) return `\n【${i + 1}】${r.code} —— ❌ ${r.error}`
+    if (!r.records.length) return `\n【${i + 1}】${r.code} —— 📭 未查询到注册信息`
+    return `\n【${i + 1}】${r.code} —— ✅ ${r.total} 条记录` +
+      r.records.map((rec, j) => `\n  · 记录 ${j + 1}：管厂 ${fmt(rec.tenantId)} ｜ 作业单位 ${fmt(rec.companyName)} ｜ 控制器 ${fmt(rec.controllerCode)}(${fmt(rec.controllerVersion)}) ｜ 手持机 ${fmt(rec.deviceCode)}(${fmt(rec.deviceVersion)}) ｜ 类型 ${fmt(rec.deviceHardware)} ｜ 场景 ${fmt(rec.deviceScene)}`).join('')
+  })
+  return `${header}\n${sections.join('\n')}`
+}
+
+// ===== 对话式设备配置修改：查设备 → 解析变更 → 弹窗确认 → 调 configBatch 保存 =====
+async function applyDeviceConfig(deviceCode, changes) {
+  let token = getDeviceQueryToken()
+  if (!token) {
+    const res = await showLoginDialog('mp')
+    if (!res || !res.success) return `⚠️ 修改设备配置需要登录云系统，请先在「三方账号授权」页面登录。`
+    token = getDeviceQueryToken()
+    if (!token) return `⚠️ 登录完成后仍未获取到凭证，请前往「三方账号授权」页面配置后重试。`
+  }
+
+  // 1. 查询设备，拿到 id（deviceIdList 需要）与当前配置
+  // 若服务器判定登录失效（本地显示已登录但 token 实际过期），弹窗重登后重试一次
+  let record
+  try {
+    let r = await fetchDeviceRecord(deviceCode, token)
+    if (!r.ok && r.error === '登录过期') {
+      const relogin = await showLoginDialog('mp')
+      if (!relogin || !relogin.success) return `⚠️ 云系统登录已失效，请在弹窗中重新登录后再试。`
+      token = getDeviceQueryToken()
+      if (!token) return `⚠️ 重新登录后仍未获取到凭证，请前往「三方账号授权」页面配置后重试。`
+      r = await fetchDeviceRecord(deviceCode, token)
+    }
+    if (!r.ok) return r.error === '登录过期' ? `⚠️ 云系统登录已失效，请重新登录后重试。` : `❌ 查询设备失败：${r.error}`
+    if (!r.records.length) return `📭 未查询到设备 ${deviceCode} 的注册信息，无法修改配置。`
+    record = r.records[0]
+  } catch (e) {
+    return '❌ 查询设备失败：' + (e.message || '请稍后重试')
+  }
+
+  // 2. 用默认值 + 记录已有字段构造 payload，再应用用户变更
+  const payload = {}
+  for (const key of Object.keys(DEVICE_CONFIG_DEFAULTS)) {
+    payload[key] = (record[key] !== undefined && record[key] !== null && record[key] !== '')
+      ? record[key] : DEVICE_CONFIG_DEFAULTS[key]
+  }
+  payload.deviceIdList = [String(record.id)]
+
+  const fmtVal = (v) => {
+    if (Array.isArray(v)) return JSON.stringify(v)
+    if (v === '' || v === null || v === undefined) return '（空）'
+    return String(v)
+  }
+  const diffLines = changes.map(c => {
+    const oldVal = payload[c.field]
+    payload[c.field] = c.value
+    return `• ${c.display}（${c.field}）：${fmtVal(oldVal)}  →  ${fmtVal(c.value)}`
+  })
+
+  // 3. 弹窗确认（字段猜错也能在这里看出来并取消）
+  const confirmText =
+    `设备：${deviceCode}（ID ${record.id}）\n\n` +
+    `即将修改以下配置：\n${diffLines.join('\n')}\n\n` +
+    `确认无误后点击「确定」保存，取消则不修改。`
+  try {
+    await ElMessageBox.confirm(confirmText, '确认修改设备配置', {
+      confirmButtonText: '确定保存',
+      cancelButtonText: '取消',
+      type: 'warning',
+      customClass: 'device-config-confirm'
+    })
+  } catch (e) {
+    return `ℹ️ 已取消修改，设备 ${deviceCode} 的配置未发生变更。`
+  }
+
+  // 4. 调 configBatch 保存
+  try {
+    const response = await fetch(DEVICE_CONFIG_URL, {
+      method: 'POST',
       headers: {
         'accept': 'application/json, text/plain, */*',
         'authorization': 'Basic ' + btoa('saber:saber_secret'),
+        'content-type': 'application/json',
         'blade-auth': `bearer ${token}`,
         'tenant-id': '000000'
-      }
+      },
+      body: JSON.stringify(payload)
     })
-    const result = await response.json()
-    if (result.code === 200 && result.data) {
-      const records = result.data.records || []
-      const total = result.data.total || 0
-      return formatDeviceReply(deviceCode, records, total)
+    const result = await parseResponseJson(response)
+    if (result && result.code === 200) {
+      return `✅ 设备 ${deviceCode} 的配置已保存成功。\n\n修改内容：\n${diffLines.join('\n')}`
     }
-    if (result.code === 401) {
-      localStorage.removeItem('mp_token')
-      localStorage.removeItem('mp_token_expire')
+    if (result && result.code === 401) {
+      clearMpLogin()
       return `⚠️ 云系统登录已过期，请重新登录后重试。`
     }
-    return `❌ 查询失败：${result.msg || result.message || '未知错误'}`
+    return `❌ 配置保存失败：${(result && (result.msg || result.error_description)) || '未知错误'}`
   } catch (e) {
-    return '❌ 网络请求失败：' + (e.message || '请稍后重试')
+    return '❌ 配置保存请求失败：' + (e.message || '请稍后重试')
   }
 }
 
