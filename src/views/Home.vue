@@ -5,7 +5,7 @@ import { useRouter } from 'vue-router'
 import { aiService } from '@/services/aiService'
 import { useLocalDiagnosis } from '@/composables/useLocalDiagnosis'
 import { getTenantName } from '@/utils/tenant.js'
-import { showLoginDialog } from '@/utils/platformLogin.js'
+import { showLoginDialog, parseResponseJson } from '@/utils/platformLogin.js'
 import deviceData from '@/views/knowledge/deviceData.json'
 
 const router = useRouter()

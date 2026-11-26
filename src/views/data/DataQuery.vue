@@ -14,8 +14,42 @@ const route = useRoute();
 // 接口配置（走 Vite 代理）
 const QUERY_URL = '/api/blade-detonate/blastDeviceFactory/page';
 const BLAST_QUERY_URL = '/api/blade-detonate/blastTask/page';
+const DETONATOR_QUERY_URL = '/api/blade-detonate/blastDetonator/page';
 const LOGIN_URL = '/api/blade-auth/oauth/token';
 const TARGET_ORIGIN = 'https://mp.holyview.cn:9443';
+
+// 管厂下拉选项（修复：模板引用了 tenantOptions 但此前未定义）
+const tenantOptions = getTenantOptions();
+
+// UID 产品类型映射：取 UID 第 6/7/8 位（1-based，即 slice(5,8)）
+// 前两位 A5 为公司代号，第 8 位为型号码，据此判定产品类型
+const UID_PRODUCT_TYPE_MAP = {
+  '1': '64A / 64F',
+  '5': '64F8C / 64F8D',
+  '7': '2103C / 2103D / 2132A',
+  '8': '2201（24 位密码）',
+  'F': '1016',
+  'H': '2201 / 2341 / 2142（48 位密码）',
+  'I': '2201 / 2341 / 2142（24 位密码）',
+  'J': '2201 / 2341 / 2142（煤许双钽 / 煤许三钽专用，24 位密码）',
+  'K': '2543',
+  'L': '2307（射孔）'
+};
+
+// 从 UID 解析产品类型
+const parseUidProductType = (uid) => {
+  const raw = String(uid == null ? '' : uid).trim();
+  const seg = raw.slice(5, 8).toUpperCase(); // 第6/7/8位
+  if (!seg) return { seg: '', company: '', model: '', type: '未知' };
+  const company = seg.slice(0, 2);
+  const model = seg.slice(2, 3);
+  return {
+    seg,
+    company,
+    model,
+    type: UID_PRODUCT_TYPE_MAP[model] || `未知（型号码 ${model || '空'}）`
+  };
+};
 
 // ==================== Tab 切换 ====================
 const activeTab = ref('device'); // 'device' 设备数据 | 'blast' 爆破记录
@@ -462,6 +496,82 @@ const handleBlastSearch = async () => {
   } finally {
     isBlastSearching.value = false;
   }
+};
+
+// ==================== 爆破任务详情：按 taskId 查雷管 UID → 产品类型统计 ====================
+const showTaskDetail = ref(false);
+const taskDetail = ref(null); // { taskId, taskCreateTime, loading, records, summary, total, error }
+
+// 取任务记录里的字段（兼容多种字段名）
+const getTaskField = (rec, keys) => {
+  for (const k of keys) {
+    if (rec[k] !== undefined && rec[k] !== null && rec[k] !== '') return rec[k];
+  }
+  return '';
+};
+
+// 点击某条爆破记录的「详情」：调 blastDetonator/page 拿全部雷管 UID，按 UID 6-8 位统计产品类型
+const openTaskDetail = async (taskRec) => {
+  if (!accessToken.value) { ElMessage.warning('请先登录'); return; }
+  const taskId = getTaskField(taskRec, ['taskId', 'id', 'task_id']);
+  const taskCreateTime = getTaskField(taskRec, ['taskCreateTime', 'taskCreateDate', 'createTime', 'explosionDate']);
+
+  showTaskDetail.value = true;
+  taskDetail.value = { taskId, taskCreateTime, loading: true, records: [], summary: [], total: 0, error: '' };
+
+  try {
+    const all = [];
+    const size = 100;
+    let current = 1;
+    let total = 0;
+    do {
+      const params = new URLSearchParams();
+      params.append('current', current);
+      params.append('size', size);
+      if (taskId) params.append('taskId', taskId);
+      if (taskCreateTime) params.append('taskCreateTime', String(taskCreateTime).replace(' ', '+'));
+      const response = await fetch(`${DETONATOR_QUERY_URL}?${params.toString()}`, {
+        method: 'GET',
+        headers: {
+          'accept': 'application/json, text/plain, */*',
+          'authorization': 'Basic ' + btoa('saber:saber_secret'),
+          'blade-auth': `bearer ${accessToken.value}`,
+          'tenant-id': '000000'
+        }
+      });
+      const result = await response.json();
+      if (result.code !== 200 || !result.data) {
+        throw new Error(result.msg || result.message || '雷管明细查询失败');
+      }
+      const records = result.data.records || [];
+      total = result.data.total || 0;
+      all.push(...records);
+      current += 1;
+      if (records.length === 0) break;
+    } while (all.length < total);
+
+    // 按 UID 第 6/7/8 位统计产品类型
+    const countMap = {};
+    const rows = all.map(rec => {
+      const uid = rec.uid != null ? rec.uid : (rec.UID ?? '');
+      const parsed = parseUidProductType(uid);
+      const key = parsed.seg || '未知';
+      if (!countMap[key]) countMap[key] = { seg: key, company: parsed.company, model: parsed.model, type: parsed.type, count: 0 };
+      countMap[key].count += 1;
+      return { ...rec, _productType: parsed.type, _uidSeg: parsed.seg };
+    });
+    const summary = Object.values(countMap).sort((a, b) => b.count - a.count);
+    taskDetail.value = { taskId, taskCreateTime, loading: false, records: rows, summary, total, error: '' };
+    logsStore.addLog('查询', '爆破任务雷管详情', `任务${taskId} 共${total}发`);
+  } catch (e) {
+    taskDetail.value = { taskId, taskCreateTime, loading: false, records: [], summary: [], total: 0, error: e.message || '查询失败' };
+    ElMessage.error('雷管明细查询失败: ' + (e.message || ''));
+  }
+};
+
+const closeTaskDetail = () => {
+  showTaskDetail.value = false;
+  taskDetail.value = null;
 };
 
 // ==================== 统一检索（同时查询设备数据 + 爆破记录） ====================
@@ -1292,6 +1402,7 @@ onUnmounted(() => {
               <tr>
                 <th>序号</th>
                 <th v-for="col in blastTableColumns" :key="col.key">{{ col.label }}</th>
+                <th>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -1301,6 +1412,9 @@ onUnmounted(() => {
                   <div class="cell-content" :title="String(formatCellValue(record, col))">
                     {{ formatCellValue(record, col) }}
                   </div>
+                </td>
+                <td class="cell-td">
+                  <button class="detail-link-btn" @click="openTaskDetail(record)">雷管详情</button>
                 </td>
               </tr>
             </tbody>
@@ -1367,6 +1481,59 @@ onUnmounted(() => {
       </div>
     </div>
   </div>
+
+  <!-- 爆破任务雷管详情弹窗 -->
+  <teleport to="body">
+    <div v-if="showTaskDetail" class="task-modal-mask" @click.self="closeTaskDetail">
+      <div class="task-modal">
+        <div class="task-modal-header">
+          <h3>爆破任务雷管详情</h3>
+          <button class="task-modal-close" @click="closeTaskDetail">×</button>
+        </div>
+        <div class="task-modal-meta">
+          任务 ID：{{ taskDetail?.taskId || '-' }}
+          <span v-if="taskDetail?.taskCreateTime">　创建时间：{{ taskDetail.taskCreateTime }}</span>
+        </div>
+
+        <div v-if="taskDetail?.loading" class="task-modal-body task-loading">正在加载雷管明细...</div>
+
+        <div v-else-if="taskDetail?.error" class="task-modal-body task-error-box">{{ taskDetail.error }}</div>
+
+        <div v-else-if="taskDetail" class="task-modal-body">
+          <!-- 产品类型统计 -->
+          <div v-if="taskDetail.summary.length" class="analysis-summary">
+            <div v-for="item in taskDetail.summary" :key="item.seg" class="summary-card">
+              <div class="summary-code">{{ item.seg }}</div>
+              <div class="summary-type">{{ item.type }}</div>
+              <div class="summary-count">{{ item.count }} 发</div>
+            </div>
+          </div>
+          <div class="detail-total">共 {{ taskDetail.total }} 发雷管</div>
+          <!-- 雷管明细 -->
+          <div class="detonator-detail">
+            <table class="trace-table">
+              <thead>
+                <tr>
+                  <th>序号</th>
+                  <th>UID</th>
+                  <th>识别码(6-8位)</th>
+                  <th>产品类型</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(r, ri) in taskDetail.records" :key="ri">
+                  <td>{{ ri + 1 }}</td>
+                  <td class="cell-td">{{ r.uid }}</td>
+                  <td class="cell-td">{{ r._uidSeg }}</td>
+                  <td class="cell-td">{{ r._productType }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </teleport>
 </template>
 
 <script>
@@ -2475,5 +2642,116 @@ export default { name: 'DataQuery' };
   .col-index {
     width: 40px;
   }
+}
+
+/* ===== 雷管详情按钮 ===== */
+.detail-link-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  color: #165dff;
+  background: #e8f3ff;
+  border: 1px solid #c9dcff;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.detail-link-btn:hover {
+  background: #d6e8ff;
+}
+
+/* ===== 雷管详情弹窗 ===== */
+.task-modal-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, .5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 2000;
+}
+.task-modal {
+  width: min(960px, 92vw);
+  max-height: 88vh;
+  background: #fff;
+  border-radius: 12px;
+  box-shadow: 0 24px 64px rgba(0,0,0,.25);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.task-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 20px;
+  border-bottom: 1px solid #e2e8f0;
+}
+.task-modal-header h3 {
+  margin: 0;
+  font-size: 16px;
+  color: #1e293b;
+}
+.task-modal-close {
+  border: none;
+  background: none;
+  font-size: 24px;
+  line-height: 1;
+  color: #94a3b8;
+  cursor: pointer;
+}
+.task-modal-close:hover { color: #475569; }
+.task-modal-meta {
+  padding: 10px 20px;
+  font-size: 13px;
+  color: #64748b;
+  background: #f8fafc;
+}
+.task-modal-body {
+  padding: 18px 20px;
+  overflow-y: auto;
+}
+.task-loading { text-align: center; color: #64748b; padding: 40px; }
+.task-error-box { color: #ef4444; }
+.detail-total {
+  font-size: 13px;
+  color: #334155;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+.analysis-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.summary-card {
+  min-width: 150px;
+  max-width: 260px;
+  padding: 12px 14px;
+  background: #fff;
+  border: 1px solid #dbe3ef;
+  border-radius: 8px;
+  box-shadow: 0 1px 3px rgba(0,0,0,.04);
+}
+.summary-code {
+  font-size: 18px;
+  font-weight: 700;
+  color: #165dff;
+  letter-spacing: 1px;
+}
+.summary-type {
+  font-size: 12px;
+  color: #475569;
+  margin: 4px 0;
+  line-height: 1.4;
+}
+.summary-count {
+  font-size: 13px;
+  color: #0f4cd0;
+  font-weight: 600;
+}
+.detonator-detail {
+  max-height: 50vh;
+  overflow-y: auto;
 }
 </style>
